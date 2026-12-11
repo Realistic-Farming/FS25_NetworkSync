@@ -18,7 +18,11 @@
 --   g_networkSync:markDirty(modId)          -- flag for the next 1Hz batch
 --   g_networkSync:syncNow(modId)            -- immediate FULL broadcast (admin settings)
 --   g_networkSync:registerAction(id, spec)  -- server-authoritative action handler
---   g_networkSync:requestAction(id, args)   -- client asks the server to run an action
+--   g_networkSync:requestAction(id, args[, onReply]) -- client asks the server to run an action
+--       registerAction(id, { onAction = function(userId, args)            -- unchanged, v1/v2
+--                            | onRequest = function(ctx, args),         -- ctx = { userId, farmId, connection, isHost }
+--                            adminOnly = true, farmScoped = false })
+--       a handler returns true (ok), false[, reason] (refused) or nothing (no verdict)
 --
 -- Path 1 (delta): if a module implements onWriteDelta, its 1Hz update sends only the
 --   changed (index,value) pairs as mode DELTA; snapshots and the drift floor always
@@ -37,6 +41,19 @@ NetworkSync.TICK_MS = 1000            -- 1Hz batch
 NetworkSync.DRIFT_FLOOR_MS = 30000    -- slow full resync so a missed delta self-heals
 NetworkSync.JOIN_REQUEST_MAX = 5      -- client full-sync request retries
 NetworkSync.JOIN_REQUEST_INTERVAL = 2000
+
+-- Action replies (client side). A request that asked for a reply waits at most this long
+-- (client dt, a transport timeout and not game time) and at most this many are kept.
+NetworkSync.REPLY_TIMEOUT_MS = 10000
+NetworkSync.MAX_PENDING_REPLIES = 32
+NetworkSync.REASON_MAX = 64
+
+-- Verdict of a handler, as carried in a reply. NO_VERDICT is a handler that returned nothing:
+-- the request ran and the handler did not say whether it worked. A requester must show "done"
+-- only for OK.
+NetworkSync.STATUS_REFUSED   = 0
+NetworkSync.STATUS_OK        = 1
+NetworkSync.STATUS_NO_VERDICT = 2
 
 -- Per-module wire mode.
 NetworkSync.MODE_FULL  = 0
@@ -63,7 +80,13 @@ function NetworkSync.new()
     self.driftAccumulator = 0
 
     -- Server-authoritative action registry (Path 3)
-    self.actions = {}          -- actionId -> { onAction, adminOnly }
+    self.actions = {}          -- actionId -> { onAction, adminOnly, farmScoped }
+
+    -- Client: requests waiting for a reply. requestId -> { cb, actionId, age }; the order
+    -- list lets the oldest be evicted past MAX_PENDING_REPLIES.
+    self.pendingReplies = {}
+    self.pendingOrder   = {}
+    self.nextRequestId  = 1
 
     -- Client reassembly + snapshot gating (Path 1/2)
     self.rxChunks        = {}  -- modId -> { count, mode, received, parts = {idx -> subarray} }
@@ -108,6 +131,15 @@ function NetworkSync:registerModule(modId, schema)
         return false
     end
 
+    -- A public module is broadcast whole to every client. A module that declares any
+    -- other visibility (for example "farm") is asking for something this route cannot
+    -- give, so it is refused loudly instead of being broadcast: use registerScopedModule.
+    if schema.visibility ~= nil and schema.visibility ~= "public" then
+        NSLogger.warning("registerModule('%s'): visibility '%s' cannot be honoured by the public route (it is sent to every client), refusing. Use registerScopedModule for per-farm data",
+            modId, tostring(schema.visibility))
+        return false
+    end
+
     if self.schemas[modId] == nil then
         table.insert(self.registerOrder, modId)
     else
@@ -138,20 +170,22 @@ end
 
 ---Register a server-authoritative action (Path 3).
 ---@param actionId string
----@param spec table  { onAction = function(userId, args), adminOnly = boolean (default true) }
+---@param spec table  { onAction = function(userId, args) | onRequest = function(ctx, args), adminOnly = boolean (default true), farmScoped = boolean (default false) }
 ---@return boolean success
 function NetworkSync:registerAction(actionId, spec)
     if type(actionId) ~= "string" or actionId == "" then
         NSLogger.warning("registerAction: invalid actionId '%s', ignoring", tostring(actionId))
         return false
     end
-    if type(spec) ~= "table" or type(spec.onAction) ~= "function" then
-        NSLogger.warning("registerAction('%s'): needs { onAction = fn }, ignoring", actionId)
+    if type(spec) ~= "table" or (type(spec.onAction) ~= "function" and type(spec.onRequest) ~= "function") then
+        NSLogger.warning("registerAction('%s'): needs { onAction = fn } or { onRequest = fn }, ignoring", actionId)
         return false
     end
     self.actions[actionId] = {
-        onAction  = spec.onAction,
+        onAction  = type(spec.onAction) == "function" and spec.onAction or nil,
+        onRequest = type(spec.onRequest) == "function" and spec.onRequest or nil,
         adminOnly = spec.adminOnly ~= false,   -- default true: admin-gated
+        farmScoped = spec.farmScoped == true,  -- default false: today's behaviour
     }
     NSLogger.debug("Registered action '%s' (adminOnly=%s)", actionId, tostring(self.actions[actionId].adminOnly))
     return true
@@ -322,14 +356,55 @@ end
 -- Server: action authorization + dispatch (Path 3)
 -- =========================================================
 
--- Called from RealisticFarmingActionEvent:run (a remote client) or requestAction on a
--- listen-server host (connection nil = the local host, implicitly authorized).
+--- The farm a connection is playing on, from the engine and never from a client's args.
+--- connection nil is the local host (FSBaseMission:getFarmId answers the local player's
+--- farm, FSBaseMission.lua:1050-1053; nil on a dedicated server). This is the CONNECTION's
+--- farm only. Which farm answers for a field is a different question (theme 3 part a).
+---@return number|nil farmId
+---@return string state  "RESOLVED", "SPECTATOR", "INVALID" or "WAITING" (no farm yet)
+function NetworkSync:resolveConnectionFarm(connection)
+    local farmId = nil
+    if g_currentMission ~= nil and g_currentMission.getFarmId ~= nil then
+        local ok, id = pcall(g_currentMission.getFarmId, g_currentMission, connection)
+        if ok then farmId = id end
+    end
+    if type(farmId) ~= "number" then return nil, "WAITING" end
+    if FarmManager ~= nil then
+        if farmId == FarmManager.SPECTATOR_FARM_ID then return farmId, "SPECTATOR" end
+        if farmId == FarmManager.GUIDED_TOUR_FARM_ID or farmId == FarmManager.INVALID_FARM_ID
+            or farmId > (FarmManager.MAX_FARM_ID or 8) or farmId < 0 then
+            return farmId, "INVALID"
+        end
+    elseif farmId == 0 then
+        return farmId, "SPECTATOR"
+    elseif farmId < 0 then
+        return farmId, "INVALID"
+    end
+    return farmId, "RESOLVED"
+end
+
+local function cleanReason(r)
+    if type(r) ~= "string" or r == "" then return "REFUSED" end
+    return string.sub(r, 1, NetworkSync.REASON_MAX)
+end
+
+-- Called from RealisticFarmingActionEvent:run / RealisticFarmingActionRequestEvent:run (a
+-- remote client) or requestAction on a listen-server host (connection nil = the local
+-- host, implicitly authorized).
+--
+-- A handler registered with onAction is called exactly as it always was: onAction(userId,
+-- args), two arguments. A handler registered with onRequest is called as
+-- onRequest(ctx, args) with ctx = { userId, farmId, connection, isHost }, built here on the
+-- server from the connection and never from anything the client wrote. Either kind may
+-- return true (STATUS_OK), false[, reason] (STATUS_REFUSED) or nothing (STATUS_NO_VERDICT).
+---@return number|nil status  nil when this peer is not a server and nothing ran
+---@return string|nil reason  set when refused, or "NO_VERDICT"
 function NetworkSync:_applyAction(actionId, args, connection)
-    if g_currentMission == nil or not g_currentMission:getIsServer() then return end
+    if g_currentMission == nil or not g_currentMission:getIsServer() then return nil, "NOT_SERVER" end
     local action = self.actions[actionId]
     if action == nil then
         NSLogger.warning("action '%s': not registered, ignoring", tostring(actionId))
-        return
+        return NetworkSync.STATUS_REFUSED, "UNKNOWN_ACTION"
     end
 
     local userId = nil
@@ -338,15 +413,121 @@ function NetworkSync:_applyAction(actionId, args, connection)
         if action.adminOnly and (user == nil or not user:getIsMasterUser()) then
             NSLogger.warning("action '%s' denied: %s is not admin",
                 actionId, (user ~= nil and user.getNickname ~= nil) and user:getNickname() or "requester")
-            return
+            return NetworkSync.STATUS_REFUSED, "NOT_ADMIN"
         end
         userId = user ~= nil and user:getId() or nil
     end
 
-    local ok, err = pcall(action.onAction, userId, args)
-    if not ok then
-        NSLogger.error("action '%s' handler failed: %s", actionId, tostring(err))
+    local farmId, farmState = self:resolveConnectionFarm(connection)
+    if action.farmScoped and farmState ~= "RESOLVED" then
+        NSLogger.warning("action '%s' refused: the requester has no player farm (%s)", actionId, farmState)
+        return NetworkSync.STATUS_REFUSED, "NO_FARM"
     end
+
+    local ok, r1, r2
+    if action.onRequest ~= nil then
+        local ctx = { userId = userId, farmId = farmId, connection = connection, isHost = (connection == nil) }
+        ok, r1, r2 = pcall(action.onRequest, ctx, args)
+    else
+        ok, r1, r2 = pcall(action.onAction, userId, args)
+    end
+    if not ok then
+        NSLogger.error("action '%s' handler failed: %s", actionId, tostring(r1))
+        return NetworkSync.STATUS_REFUSED, "HANDLER_ERROR"
+    end
+    if r1 == false then
+        return NetworkSync.STATUS_REFUSED, cleanReason(r2)
+    elseif r1 == true then
+        return NetworkSync.STATUS_OK, nil
+    end
+    return NetworkSync.STATUS_NO_VERDICT, "NO_VERDICT"
+end
+
+--- Callback form of a status: ok is true, false, or nil (no verdict / unknown).
+local function statusToCallback(status, reason)
+    if status == NetworkSync.STATUS_OK then return true, nil end
+    if status == NetworkSync.STATUS_REFUSED then return false, reason end
+    return nil, reason or "NO_VERDICT"
+end
+
+--- Server: run a request that asked for a reply, and answer the requester (only that
+--- connection, never a broadcast). requestId 0 is a request with no reply.
+--- State BEFORE the reply: the public modules the handler marked dirty are flushed ahead of
+--- the reply on the same ordered channel, so a UI that refreshes on "ok" reads the new state.
+--- Scoped publications are NOT flushed here (that would run every producer for every
+--- connection per request, a loop a client could drive); they arrive on their own 1 Hz
+--- cadence, so a UI that reads scoped state must not assume it is current at the reply.
+function NetworkSync:_applyActionAndReply(actionId, args, connection, requestId)
+    local status, reason = self:_applyAction(actionId, args, connection)
+    if status == nil or type(requestId) ~= "number" or requestId <= 0 or connection == nil then return status, reason end
+    if status ~= NetworkSync.STATUS_REFUSED then
+        local okf, errf = pcall(self._broadcastDirty, self)
+        if not okf then NSLogger.error("flush before reply failed: %s", tostring(errf)) end
+    end
+    if RealisticFarmingActionReplyEvent ~= nil then
+        pcall(function()
+            connection:sendEvent(RealisticFarmingActionReplyEvent.new(requestId, status, reason))
+        end)
+    end
+    return status, reason
+end
+
+--- Server: answer a request we refuse to run (a forged or oversize stream) with a refusal.
+function NetworkSync:replyRefusal(connection, requestId, reason)
+    if g_currentMission == nil or not g_currentMission:getIsServer() then return end
+    if connection == nil or type(requestId) ~= "number" or requestId <= 0 or RealisticFarmingActionReplyEvent == nil then return end
+    pcall(function()
+        connection:sendEvent(RealisticFarmingActionReplyEvent.new(requestId, NetworkSync.STATUS_REFUSED, reason))
+    end)
+end
+
+-- Client: a reply arrived. An id we are not waiting for (answered, expired, forged) is ignored.
+function NetworkSync:_receiveReply(requestId, status, reason)
+    if g_currentMission ~= nil and g_currentMission:getIsServer() then return end
+    local ok, r = statusToCallback(status, cleanReason(reason))
+    self:_finishPending(requestId, ok, r)
+end
+
+function NetworkSync:_dropPending(requestId)
+    self.pendingReplies[requestId] = nil
+    for i = #self.pendingOrder, 1, -1 do
+        if self.pendingOrder[i] == requestId then table.remove(self.pendingOrder, i) break end
+    end
+end
+
+function NetworkSync:_finishPending(requestId, ok, reason)
+    local p = self.pendingReplies[requestId]
+    if p == nil then self:_dropPending(requestId) return end
+    self:_dropPending(requestId)
+    if p.cb ~= nil then
+        local okc, err = pcall(p.cb, ok, reason, p.actionId)
+        if not okc then NSLogger.error("reply callback for '%s' failed: %s", tostring(p.actionId), tostring(err)) end
+    end
+end
+
+function NetworkSync:_addPending(actionId, cb)
+    local id = self.nextRequestId
+    while self.pendingReplies[id] ~= nil do id = (id >= 2147483647) and 1 or (id + 1) end
+    self.nextRequestId = (id >= 2147483647) and 1 or (id + 1)
+    while #self.pendingOrder >= NetworkSync.MAX_PENDING_REPLIES do
+        self:_finishPending(self.pendingOrder[1], nil, "EVICTED")
+    end
+    self.pendingReplies[id] = { cb = cb, actionId = actionId, age = 0 }
+    self.pendingOrder[#self.pendingOrder + 1] = id
+    return id
+end
+
+function NetworkSync:_expireReplies(dt)
+    if #self.pendingOrder == 0 then return end
+    local expired = {}
+    for _, id in ipairs(self.pendingOrder) do
+        local p = self.pendingReplies[id]
+        if p ~= nil then
+            p.age = p.age + dt
+            if p.age >= NetworkSync.REPLY_TIMEOUT_MS then expired[#expired + 1] = id end
+        end
+    end
+    for _, id in ipairs(expired) do self:_finishPending(id, nil, "TIMEOUT") end
 end
 
 --- A KEYED ARGS TABLE IS EMPTY ON THE WIRE. The action event writes args[1..#args]
@@ -379,15 +560,52 @@ function NetworkSync:_warnKeyedArgs(actionId, args)
 end
 
 ---Client asks the server to run an action. On a listen-server host, applies directly.
-function NetworkSync:requestAction(actionId, args)
+---
+--- The optional third argument asks for the server's answer:
+---   onReply(ok, reason, actionId)
+---     ok == true   the handler ran and did not refuse
+---     ok == false  refused; reason is a short code (NOT_ADMIN, NO_FARM, UNKNOWN_ACTION,
+---                  HANDLER_ERROR, or the handler's own string)
+---     ok == nil    no verdict or outcome unknown: NO_VERDICT (the handler returned nothing),
+---                  NOT_SENT (the connection is not ready; the callback runs before requestAction returns), TIMEOUT, EVICTED, RELOAD (mission change), or NO_REPLY (a server without the
+---                  reply channel)
+--- Called at most once. On a host it is called before requestAction returns. Without a
+--- callback nothing changes from before: the legacy event is sent and no reply is made.
+--- The return value is still "the request was handed over", never the outcome.
+function NetworkSync:requestAction(actionId, args, onReply)
     self:_warnKeyedArgs(actionId, args)
+    if type(onReply) ~= "function" then onReply = nil end
     if g_currentMission ~= nil and g_currentMission:getIsServer() then
-        self:_applyAction(actionId, args, nil)
+        local status, reason = self:_applyAction(actionId, args, nil)
+        if onReply ~= nil then
+            local ok, r = statusToCallback(status, reason)
+            local okc, err = pcall(onReply, ok, r, actionId)
+            if not okc then NSLogger.error("reply callback for '%s' failed: %s", tostring(actionId), tostring(err)) end
+        end
         return true
     end
     if g_client ~= nil then
         local serverConn = g_client:getServerConnection()
         if serverConn ~= nil then
+            if onReply ~= nil then
+                if serverConn.isReadyForEvents == false then
+                    -- The join window: the engine would drop the send (Connection.lua:76).
+                    pcall(onReply, nil, "NOT_SENT", actionId)
+                    return false
+                end
+                -- A class the server does not have never gets an event id on this client
+                -- (network/Client.lua:410-417), so the reply channel is absent: send the
+                -- legacy event and report the outcome as unknown.
+                local ev = RealisticFarmingActionRequestEvent
+                if ev ~= nil and ev.eventId ~= nil then
+                    local requestId = self:_addPending(actionId, onReply)
+                    serverConn:sendEvent(ev.new(actionId, args, requestId))
+                    return true
+                end
+                serverConn:sendEvent(RealisticFarmingActionEvent.new(actionId, args))
+                pcall(onReply, nil, "NO_REPLY", actionId)
+                return true
+            end
             serverConn:sendEvent(RealisticFarmingActionEvent.new(actionId, args))
             return true
         end
@@ -523,6 +741,10 @@ function NetworkSync:onMissionLoaded()
     self.rxChunks = {}
     self.snapshotReceived = {}
     self.pendingDeltas = {}
+    -- A request still waiting across a mission change gets an answer, never silence.
+    while #self.pendingOrder > 0 do self:_finishPending(self.pendingOrder[1], nil, "RELOAD") end
+    self.pendingReplies = {}
+    self.pendingOrder = {}
 
     if g_currentMission ~= nil and not g_currentMission:getIsServer() then
         self.needsFullSync = true
@@ -568,6 +790,7 @@ function NetworkSync:update(dt)
             if self._scopedDriftFloor ~= nil then self:_scopedDriftFloor() end
         end
     else
+        self:_expireReplies(dt)
         -- NS-7: scoped subscription bursts and recovery run beside the public
         -- join handshake, independently of it.
         if self._scopedClientUpdate ~= nil then self:_scopedClientUpdate(dt) end
@@ -641,7 +864,7 @@ function NetworkSync:getStatus()
             tostring(self.dirtyMods[modId] == true), tostring(self.snapshotReceived[modId] == true)))
     end
     for actionId, a in pairs(self.actions) do
-        table.insert(lines, string.format("  action %s (adminOnly=%s)", actionId, tostring(a.adminOnly)))
+        table.insert(lines, string.format("  action %s (adminOnly=%s, farmScoped=%s)", actionId, tostring(a.adminOnly), tostring(a.farmScoped)))
     end
     if self.getScopedStatusLines ~= nil then
         for _, line in ipairs(self:getScopedStatusLines()) do table.insert(lines, line) end
