@@ -269,6 +269,9 @@ group("R", function()
     local rq = RealisticFarmingActionRequestEvent.emptyNew()
     rq:readStream(s2, conn)
     T.eq("R10 forged count is malformed", rq.malformed, "ARG_COUNT_OUT_OF_RANGE")
+    local mrep = conn.sent[#conn.sent]
+    T.ok("R10 and the requester is told MALFORMED, not left to time out", mrep ~= nil and mrep.status == 0 and mrep.reason == "MALFORMED")
+    conn.sent[#conn.sent] = nil
     T.ok("R10 and never runs", not ran)
 
     -- R11 host: callback synchronous with the real result
@@ -362,6 +365,18 @@ group("T", function()
     cli4:requestAction("a", {}, function() end)
     cli4:onMissionLoaded()
     T.eq("T5 mission load clears pending replies", #cli4.pendingOrder, 0)
+    local reloadGot
+    cli4:requestAction("a", {}, function(ok, reason) reloadGot = { ok, reason } end)
+    cli4:onMissionLoaded()
+    T.ok("T5 and the waiting callback gets nil, RELOAD", reloadGot ~= nil and reloadGot[1] == nil and reloadGot[2] == "RELOAD")
+    -- id wrap never lands on a pending id
+    local cli6 = clientCore({})
+    cli6.nextRequestId = 2147483647
+    cli6:requestAction("a", {}, function() end)
+    cli6.nextRequestId = 2147483647
+    cli6:requestAction("a", {}, function() end)
+    T.eq("T7 wrapped ids skip a pending id", #cli6.pendingOrder, 2)
+    T.ok("T7 and are distinct", cli6.pendingOrder[1] ~= cli6.pendingOrder[2])
 end)
 
 -- ══ P. PRIVACY DECLARATION ═══════════════════════════════════════════════

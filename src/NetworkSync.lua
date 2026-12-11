@@ -452,17 +452,17 @@ end
 
 --- Server: run a request that asked for a reply, and answer the requester (only that
 --- connection, never a broadcast). requestId 0 is a request with no reply.
---- State BEFORE the reply: what the handler changed is flushed (public dirty modules and
---- scoped publications) ahead of the reply on the same ordered channel, so a UI that
---- refreshes on "ok" reads the new state, not the old one.
+--- State BEFORE the reply: the public modules the handler marked dirty are flushed ahead of
+--- the reply on the same ordered channel, so a UI that refreshes on "ok" reads the new state.
+--- Scoped publications are NOT flushed here (that would run every producer for every
+--- connection per request, a loop a client could drive); they arrive on their own 1 Hz
+--- cadence, so a UI that reads scoped state must not assume it is current at the reply.
 function NetworkSync:_applyActionAndReply(actionId, args, connection, requestId)
     local status, reason = self:_applyAction(actionId, args, connection)
     if status == nil or type(requestId) ~= "number" or requestId <= 0 or connection == nil then return status, reason end
     if status ~= NetworkSync.STATUS_REFUSED then
-        pcall(function()
-            self:_broadcastDirty()
-            if self._scopedPublishAll ~= nil then self:_scopedPublishAll() end
-        end)
+        local okf, errf = pcall(self._broadcastDirty, self)
+        if not okf then NSLogger.error("flush before reply failed: %s", tostring(errf)) end
     end
     if RealisticFarmingActionReplyEvent ~= nil then
         pcall(function()
@@ -470,6 +470,15 @@ function NetworkSync:_applyActionAndReply(actionId, args, connection, requestId)
         end)
     end
     return status, reason
+end
+
+--- Server: answer a request we refuse to run (a forged or oversize stream) with a refusal.
+function NetworkSync:replyRefusal(connection, requestId, reason)
+    if g_currentMission == nil or not g_currentMission:getIsServer() then return end
+    if connection == nil or type(requestId) ~= "number" or requestId <= 0 or RealisticFarmingActionReplyEvent == nil then return end
+    pcall(function()
+        connection:sendEvent(RealisticFarmingActionReplyEvent.new(requestId, NetworkSync.STATUS_REFUSED, reason))
+    end)
 end
 
 -- Client: a reply arrived. An id we are not waiting for (answered, expired, forged) is ignored.
@@ -498,8 +507,8 @@ end
 
 function NetworkSync:_addPending(actionId, cb)
     local id = self.nextRequestId
-    self.nextRequestId = id + 1
-    if self.nextRequestId > 2147483647 then self.nextRequestId = 1 end
+    while self.pendingReplies[id] ~= nil do id = (id >= 2147483647) and 1 or (id + 1) end
+    self.nextRequestId = (id >= 2147483647) and 1 or (id + 1)
     while #self.pendingOrder >= NetworkSync.MAX_PENDING_REPLIES do
         self:_finishPending(self.pendingOrder[1], nil, "EVICTED")
     end
@@ -558,7 +567,7 @@ end
 ---     ok == false  refused; reason is a short code (NOT_ADMIN, NO_FARM, UNKNOWN_ACTION,
 ---                  HANDLER_ERROR, or the handler's own string)
 ---     ok == nil    no verdict or outcome unknown: NO_VERDICT (the handler returned nothing),
----                  NOT_SENT (the connection is not ready), TIMEOUT, EVICTED, or NO_REPLY (a server without the
+---                  NOT_SENT (the connection is not ready; the callback runs before requestAction returns), TIMEOUT, EVICTED, RELOAD (mission change), or NO_REPLY (a server without the
 ---                  reply channel)
 --- Called at most once. On a host it is called before requestAction returns. Without a
 --- callback nothing changes from before: the legacy event is sent and no reply is made.
@@ -732,6 +741,8 @@ function NetworkSync:onMissionLoaded()
     self.rxChunks = {}
     self.snapshotReceived = {}
     self.pendingDeltas = {}
+    -- A request still waiting across a mission change gets an answer, never silence.
+    while #self.pendingOrder > 0 do self:_finishPending(self.pendingOrder[1], nil, "RELOAD") end
     self.pendingReplies = {}
     self.pendingOrder = {}
 

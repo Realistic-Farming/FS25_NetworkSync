@@ -106,10 +106,10 @@ MUTATIONS = [
   [("    streamWriteInt32(streamId, self.requestId)\n    streamWriteUInt8(streamId, self.status)", "    streamWriteUInt8(streamId, self.status)\n    streamWriteInt32(streamId, self.requestId)", 1)],
   "the reply writes its fields in another order than it reads"),
  ("H1-no-flush-before-reply", NS,
-  [("            self:_broadcastDirty()\n            if self._scopedPublishAll ~= nil then self:_scopedPublishAll() end\n", "", 1)],
+  [("        local okf, errf = pcall(self._broadcastDirty, self)\n", "        local okf, errf = true, nil\n", 1)],
   "the reply races ahead of the state it reports"),
  ("H2-flush-after-reply", NS,
-  [("    if status ~= NetworkSync.STATUS_REFUSED then\n        pcall(function()", "    if false then\n        pcall(function()", 1)],
+  [("    if status ~= NetworkSync.STATUS_REFUSED then\n        local okf", "    if false then\n        local okf", 1)],
   "the flush is skipped"),
  ("H3-not-sent-ignored", NS,
   [("                if serverConn.isReadyForEvents == false then", "                if false then", 1)],
@@ -120,6 +120,15 @@ MUTATIONS = [
  ("H5-onrequest-ignored", NS,
   [("    if action.onRequest ~= nil then\n        local ctx", "    if false then\n        local ctx", 1)],
   "an onRequest-only handler is called as onAction (nil)"),
+ ("I1-reload-drops-callbacks", NS,
+  [("    while #self.pendingOrder > 0 do self:_finishPending(self.pendingOrder[1], nil, \"RELOAD\") end\n", "", 1)],
+  "a request pending across a mission change never gets an answer"),
+ ("I2-malformed-gets-no-reply", EV,
+  [("        if g_networkSync ~= nil and g_networkSync.replyRefusal ~= nil then\n            g_networkSync:replyRefusal(connection, self.requestId, \"MALFORMED\")\n        end\n", "", 1)],
+  "an oversize request is dropped silently and the requester waits for the timeout"),
+ ("I3-id-reuse", NS,
+  [("    while self.pendingReplies[id] ~= nil do id = (id >= 2147483647) and 1 or (id + 1) end\n", "", 1)],
+  "a wrapped request id lands on a pending one"),
 ]
 
 def sha(b): return hashlib.sha256(b).hexdigest()

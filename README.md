@@ -111,7 +111,7 @@ g_networkSync:requestAction("MyMod_Assign", { uuid }, function(ok, reason, actio
 end)
 ```
 
-Show "done" only for `ok == true`. Without a callback nothing changes: no reply is made. Server code that wants an action for a chosen farm calls its own function; `requestAction` on a server is for the local player's own input.
+Show "done" only for `ok == true`. When a callback is passed, an `onAction` handler's `true` and `false` are read as a verdict too, so a legacy handler that returns `false` for "nothing to do" shows as refused to a caller that asked; return nothing for a no-op. Changed public modules are sent before the reply; scoped publications arrive on their own cadence. Without a callback nothing changes: no reply is made. Server code that wants an action for a chosen farm calls its own function; `requestAction` on a server is for the local player's own input.
 
 ### Private data
 

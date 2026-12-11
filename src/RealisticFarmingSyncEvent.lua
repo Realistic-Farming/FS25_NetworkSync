@@ -333,6 +333,10 @@ function RealisticFarmingActionRequestEvent:readStream(streamId, connection)
     self.args = {}
     if not countWithinBound(n, RealisticFarmingActionEvent.MAX_ARGS) then
         self.malformed = "ARG_COUNT_OUT_OF_RANGE"
+        -- Never run; but a requester that asked for a reply is told, not left to time out.
+        if g_networkSync ~= nil and g_networkSync.replyRefusal ~= nil then
+            g_networkSync:replyRefusal(connection, self.requestId, "MALFORMED")
+        end
         return
     end
     for i = 1, n do
