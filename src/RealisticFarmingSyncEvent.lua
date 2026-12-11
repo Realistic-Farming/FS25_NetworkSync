@@ -27,6 +27,10 @@
 --     (master user, or the action's own gate) and applies it; the resulting state
 --     change flags its module dirty and the normal sync path carries the result down.
 --
+--   RealisticFarmingActionRequestEvent / RealisticFarmingActionReplyEvent: the same action
+--     request with a requestId, and the server's one-connection answer (ok or refused with
+--     a short reason). See the end of this file. The legacy action event is unchanged.
+--
 -- Per-value type tagging (unchanged from v1): each value is a UInt8 tag then the
 -- typed value. Integers that fit int32 are sent as int32 (exact); fractional or
 -- out-of-range numbers fall back to float32; booleans and strings have their own tags.
@@ -283,5 +287,110 @@ function RealisticFarmingActionEvent:run(connection)
     end
     if g_networkSync ~= nil then
         g_networkSync:_applyAction(self.actionId, self.args, connection)
+    end
+end
+
+-- =========================================================
+-- Action request with a reply, and the reply (client <-> server)
+-- =========================================================
+-- RealisticFarmingActionRequestEvent is the legacy action event plus a requestId; the
+-- server runs it exactly as it runs the legacy one and answers that one connection with
+-- RealisticFarmingActionReplyEvent(requestId, ok, reason). The legacy event is kept
+-- as it was, so a client without these classes still works (it just gets no reply), and
+-- a client sends this one only when the server's event table has it (requestAction).
+-- The reply carries a short reason code, never the args and never another farm's data.
+
+RealisticFarmingActionRequestEvent = RealisticFarmingActionRequestEvent or {}
+local RealisticFarmingActionRequestEvent_mt = Class(RealisticFarmingActionRequestEvent, Event)
+InitEventClass(RealisticFarmingActionRequestEvent, "RealisticFarmingActionRequestEvent")
+
+function RealisticFarmingActionRequestEvent.emptyNew()
+    return Event.new(RealisticFarmingActionRequestEvent_mt)
+end
+
+function RealisticFarmingActionRequestEvent.new(actionId, args, requestId)
+    local self = RealisticFarmingActionRequestEvent.emptyNew()
+    self.actionId = actionId or ""
+    self.args = args or {}
+    self.requestId = requestId or 0
+    return self
+end
+
+function RealisticFarmingActionRequestEvent:writeStream(streamId, connection)
+    streamWriteString(streamId, self.actionId)
+    streamWriteInt32(streamId, self.requestId)
+    local n = #self.args
+    streamWriteInt32(streamId, n)
+    for i = 1, n do
+        writeValue(streamId, self.args[i])
+    end
+end
+
+function RealisticFarmingActionRequestEvent:readStream(streamId, connection)
+    self.actionId = streamReadString(streamId)
+    self.requestId = streamReadInt32(streamId)
+    local n = streamReadInt32(streamId)
+    self.args = {}
+    if not countWithinBound(n, RealisticFarmingActionEvent.MAX_ARGS) then
+        self.malformed = "ARG_COUNT_OUT_OF_RANGE"
+        return
+    end
+    for i = 1, n do
+        self.args[i] = readValue(streamId)
+    end
+    self:run(connection)
+end
+
+function RealisticFarmingActionRequestEvent:run(connection)
+    if g_currentMission == nil or not g_currentMission:getIsServer() then
+        return
+    end
+    if g_networkSync ~= nil then
+        g_networkSync:_applyActionAndReply(self.actionId, self.args, connection, self.requestId)
+    end
+end
+
+RealisticFarmingActionReplyEvent = RealisticFarmingActionReplyEvent or {}
+local RealisticFarmingActionReplyEvent_mt = Class(RealisticFarmingActionReplyEvent, Event)
+InitEventClass(RealisticFarmingActionReplyEvent, "RealisticFarmingActionReplyEvent")
+
+function RealisticFarmingActionReplyEvent.emptyNew()
+    return Event.new(RealisticFarmingActionReplyEvent_mt)
+end
+
+function RealisticFarmingActionReplyEvent.new(requestId, status, reason)
+    local self = RealisticFarmingActionReplyEvent.emptyNew()
+    self.requestId = requestId or 0
+    self.status = status or 0
+    self.reason = reason
+    return self
+end
+
+function RealisticFarmingActionReplyEvent:writeStream(streamId, connection)
+    streamWriteInt32(streamId, self.requestId)
+    streamWriteUInt8(streamId, self.status)
+    local r = self.reason
+    if type(r) ~= "string" then r = "" end
+    streamWriteString(streamId, string.sub(r, 1, 64))
+end
+
+function RealisticFarmingActionReplyEvent:readStream(streamId, connection)
+    -- Only a server sends replies; a reply that reaches a server is forged: read none of it.
+    if g_currentMission ~= nil and g_currentMission:getIsServer() then
+        self.malformed = "WRONG_SIDE"
+        return
+    end
+    self.requestId = streamReadInt32(streamId)
+    self.status = streamReadUInt8(streamId)
+    self.reason = streamReadString(streamId)
+    self:run(connection)
+end
+
+function RealisticFarmingActionReplyEvent:run(connection)
+    if g_currentMission ~= nil and g_currentMission:getIsServer() then
+        return
+    end
+    if g_networkSync ~= nil then
+        g_networkSync:_receiveReply(self.requestId, self.status, self.reason)
     end
 end
