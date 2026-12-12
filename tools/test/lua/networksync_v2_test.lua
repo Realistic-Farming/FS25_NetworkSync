@@ -74,7 +74,7 @@ do
   T.eq("delta: value", deltaGot and deltaGot[2], 99)
 end
 
--- ── Path 1 invariant: a DELTA before the snapshot is HELD, then flushed ──
+-- ── Path 1 invariant: a DELTA before the snapshot is HELD, then dropped when the FULL lands (NS-T2) ──
 do
   local nsS = NetworkSync.new()
   nsS:registerModule("GammaMod", {
@@ -97,11 +97,11 @@ do
   for _, e in ipairs(serverSend(function() nsS:markDirty("GammaMod"); nsS:_broadcastDirty() end)) do deliver(e, nsC) end
   T.eq("hold: delta not applied before snapshot", #order, 0)
 
-  -- Now the snapshot: applies full, then flushes the held delta.
+  -- Now the snapshot: applies full; the held delta is older than it and is dropped (NS-T2).
   for _, e in ipairs(serverSend(function() nsS:syncNow("GammaMod") end)) do deliver(e, nsC) end
-  T.eq("hold: two applies after snapshot", #order, 2)
-  T.eq("hold: full first", order[1], "full")
-  T.eq("hold: delta flushed second", order[2], "delta")
+  T.eq("hold: one apply after snapshot (the FULL)", #order, 1)
+  T.eq("hold: full applied", order[1], "full")
+  T.eq("hold: the older held delta is dropped", order[2], nil)
 end
 
 -- ── Path 2: chunking + reassembly of an oversized module ──

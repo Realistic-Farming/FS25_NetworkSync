@@ -23,7 +23,8 @@
 -- Path 1 (delta): if a module implements onWriteDelta, its 1Hz update sends only the
 --   changed (index,value) pairs as mode DELTA; snapshots and the drift floor always
 --   send FULL via onWriteState. Two invariants: a client applies no DELTA for a module
---   until it has applied that module's FULL snapshot (deltas are held until then), and
+--   until it has applied that module's FULL snapshot (deltas are held until then, and
+--   dropped when it lands: they are older than it), and
 --   a slow drift-floor FULL resync self-heals any missed delta.
 -- Path 2 (chunking): any module payload over the event budget splits into ordered
 --   chunks that reassemble on the client. Small modules are chunkCount 1.
@@ -68,7 +69,7 @@ function NetworkSync.new()
     -- Client reassembly + snapshot gating (Path 1/2)
     self.rxChunks        = {}  -- modId -> { count, mode, received, parts = {idx -> subarray} }
     self.snapshotReceived = {} -- modId -> bool (a FULL has been applied)
-    self.pendingDeltas   = {}  -- modId -> array of delta arrays held until the snapshot lands
+    self.pendingDeltas   = {}  -- modId -> array of delta arrays held until the snapshot lands, then dropped
 
     -- Client join-sync request state.
     --
@@ -449,16 +450,15 @@ function NetworkSync:_dispatchModule(modId, mode, values)
             return
         end
         self.snapshotReceived[modId] = true
-        -- Flush any deltas that arrived before this snapshot, in order.
+        -- NS-T2: a delta held before this snapshot is OLDER than it. The server sent
+        -- it before it built this FULL, and one reliable connection delivers in send
+        -- order, so the snapshot already contains every change the delta carried.
+        -- Applying it now would write old values over newer ones (a module whose delta
+        -- replaces a header wholesale would show a stale header). Drop it.
         local pend = self.pendingDeltas[modId]
         if pend ~= nil then
             self.pendingDeltas[modId] = nil
-            if schema.onReadDelta ~= nil then
-                for _, d in ipairs(pend) do
-                    local ok2, err2 = pcall(schema.onReadDelta, d)
-                    if not ok2 then NSLogger.error("onReadDelta (flushed) failed for '%s': %s", modId, tostring(err2)) end
-                end
-            end
+            NSLogger.debug("dropped %d delta(s) for '%s' held before its snapshot (older than it)", #pend, modId)
         end
     else
         -- DELTA: hold until this module's FULL snapshot has been applied.
