@@ -57,7 +57,7 @@ g_networkSync:registerModule("MyMod_Sync", {
 ```
 
 - The 1Hz batch sends `onWriteDelta` (mode DELTA) when it is present; the join snapshot, `syncNow`, and the drift floor always send the full `onWriteState`, so `onWriteState` stays required.
-- Two guarantees hold the client consistent: a client applies no delta for a module until it has applied that module's full snapshot (deltas that arrive first are held, then flushed in order), and a slow full resync (the drift floor) self-heals any missed delta within a bounded window.
+- Two guarantees hold the client consistent: a client applies no delta for a module until it has applied that module's full snapshot (deltas that arrive first are held, then dropped when the snapshot lands, because they are older than it), and a slow full resync (the drift floor) self-heals any missed delta within a bounded window.
 
 ## Large modules (v2)
 
