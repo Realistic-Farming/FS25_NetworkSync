@@ -13,6 +13,9 @@ the repo's git history and README.
 
 ## [Unreleased]
 
+### Fixed
+- Multiplayer: an action from a player the server has not yet resolved to a user (the moments just after connecting) is refused for every action, not only admin ones. Before, such a sender reached handlers registered for everyone with no user id, the same value the host's own call passes, and a handler that reads that as the host ran it unchecked. The host's own call is unchanged.
+
 ## [2.2.0.0] - 2026-10-12
 
 > **This is not a final release.** It gives everyone, testers and players, new or returning, everything we have built so far, so nobody has to wait on an old version any longer. The Realistic Farming suite is far from done: we are still building and expanding every mod, and completing it could take months, possibly a year. Expect changes and rough edges along the way, and please report anything that looks wrong.
