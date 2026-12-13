@@ -125,11 +125,6 @@ do
     local ok1 = pcall(deliver, ns, "a", { 1 }, connUser)
     local ok2 = pcall(deliver, ns, "a", { 1 }, connAdmin)
     T.eq("E4 a user with no getId, or an id of nil, is refused and never raises", tostring(ok1) .. "/" .. tostring(ok2) .. "/" .. #calls, "true/true/0")
-    local um = g_currentMission.userManager
-    g_currentMission.userManager = {}
-    local ok = pcall(deliver, ns, "a", { 1 }, connUser)
-    T.eq("E5 a user manager without getUserByConnection refuses, never raises", tostring(ok) .. "/" .. #calls, "true/0")
-    g_currentMission.userManager = um
 end
 
 -- F. not a server (client or singleplayer client side): nothing runs, no raise

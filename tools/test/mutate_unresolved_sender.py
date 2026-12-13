@@ -43,8 +43,6 @@ MUTATIONS = [
   "refused silently"),
  ("U12-server-gate-dropped", NS, [("    if g_currentMission == nil or not g_currentMission:getIsServer() then return end\n    local action = self.actions[actionId]", "    local action = self.actions[actionId]", 1)],
   "non-server peers run actions"),
- ("U13-manager-method-unchecked", NS, [("um ~= nil and um.getUserByConnection ~= nil and um:getUserByConnection(connection) or nil", "um ~= nil and um:getUserByConnection(connection) or nil", 1)],
-  "a user manager without the method raises"),
 ]
 
 def sha(b): return hashlib.sha256(b).hexdigest()
