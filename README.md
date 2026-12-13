@@ -80,8 +80,6 @@ g_networkSync:requestAction("MyMod_Reset", { fieldId })
 
 An unauthorized, unknown, or malformed request applies nothing (a plain server-side early return). On a listen-server host the request applies directly.
 
-A sender the server has not yet resolved to a user (just after connecting) is refused for every action, `adminOnly = false` included, so a handler's `userId` is nil only for the host's own call.
-
 ## Single-player
 
 A no-op. The batch loop runs but broadcasts to no one; companions call `markDirty` without needing to know whether they are in single-player or multiplayer.

@@ -14,7 +14,7 @@ def p(rel): return os.path.join(ROOT, rel)
 
 NS = "src/NetworkSync.lua"
 GUARD = "        if id == nil then\n            NSLogger.warning(\"action '%s' denied: the sender has no resolved user\", actionId)\n            return\n        end\n"
-ADMIN = "        if action.adminOnly and not user:getIsMasterUser() then\n"
+ADMIN = "        if action.adminOnly and (user == nil or not user:getIsMasterUser()) then\n"
 IDL = "        local id = (user ~= nil and user.getId ~= nil) and user:getId() or nil\n"
 UID = "        userId = id\n"
 
