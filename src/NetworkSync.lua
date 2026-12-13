@@ -341,7 +341,15 @@ function NetworkSync:_applyAction(actionId, args, connection)
                 actionId, (user ~= nil and user.getNickname ~= nil) and user:getNickname() or "requester")
             return
         end
-        userId = user ~= nil and user:getId() or nil
+        -- A remote sender the engine has not resolved to a user yet (the join window: events
+        -- are read from a connection before its user is added) is refused for every action,
+        -- adminOnly or not. A handler's userId nil must mean only "the host's own call"
+        -- (connection nil above); several adopters read nil as the trusted host (issue #18).
+        if user == nil then
+            NSLogger.warning("action '%s' denied: the sender has no resolved user", actionId)
+            return
+        end
+        userId = user:getId()
     end
 
     local ok, err = pcall(action.onAction, userId, args)
