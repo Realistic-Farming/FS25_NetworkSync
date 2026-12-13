@@ -335,21 +335,24 @@ function NetworkSync:_applyAction(actionId, args, connection)
 
     local userId = nil
     if connection ~= nil then
-        local user = g_currentMission.userManager and g_currentMission.userManager:getUserByConnection(connection)
-        if action.adminOnly and (user == nil or not user:getIsMasterUser()) then
-            NSLogger.warning("action '%s' denied: %s is not admin",
-                actionId, (user ~= nil and user.getNickname ~= nil) and user:getNickname() or "requester")
-            return
-        end
+        local um = g_currentMission.userManager
+        local user = um ~= nil and um.getUserByConnection ~= nil and um:getUserByConnection(connection) or nil
         -- A remote sender the engine has not resolved to a user yet (the join window: events
         -- are read from a connection before its user is added) is refused for every action,
         -- adminOnly or not. A handler's userId nil must mean only "the host's own call"
         -- (connection nil above); several adopters read nil as the trusted host (issue #18).
-        if user == nil then
+        -- A user object that cannot give an id counts as unresolved.
+        local id = (user ~= nil and user.getId ~= nil) and user:getId() or nil
+        if id == nil then
             NSLogger.warning("action '%s' denied: the sender has no resolved user", actionId)
             return
         end
-        userId = user:getId()
+        if action.adminOnly and not user:getIsMasterUser() then
+            NSLogger.warning("action '%s' denied: %s is not admin",
+                actionId, user.getNickname ~= nil and user:getNickname() or "requester")
+            return
+        end
+        userId = id
     end
 
     local ok, err = pcall(action.onAction, userId, args)

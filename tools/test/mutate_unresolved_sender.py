@@ -13,49 +13,38 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 def p(rel): return os.path.join(ROOT, rel)
 
 NS = "src/NetworkSync.lua"
-G = "        if user == nil then\n            NSLogger.warning(\"action '%s' denied: the sender has no resolved user\", actionId)\n            return\n        end\n        userId = user:getId()\n"
+GUARD = "        if id == nil then\n            NSLogger.warning(\"action '%s' denied: the sender has no resolved user\", actionId)\n            return\n        end\n"
+ADMIN = "        if action.adminOnly and not user:getIsMasterUser() then\n"
+IDL = "        local id = (user ~= nil and user.getId ~= nil) and user:getId() or nil\n"
+UID = "        userId = id\n"
+
 MUTATIONS = [
- ("U1-guard-removed", NS,
-  [(G, "        userId = user ~= nil and user:getId() or nil\n", 1)],
-  "the original hole: no user passes as nil"),
- ("U2-guard-only-when-adminOnly", NS,
-  [("        if user == nil then\n            NSLogger.warning(\"action '%s' denied: the sender", "        if user == nil and action.adminOnly then\n            NSLogger.warning(\"action '%s' denied: the sender", 1),
-   ("        userId = user:getId()\n", "        userId = user ~= nil and user:getId() or nil\n", 1)],
+ ("U1-guard-removed", NS, [(GUARD, "", 1)],
+  "the original hole: no user passes (a nil id)"),
+ ("U2-guard-only-when-adminOnly", NS, [(GUARD, "        if id == nil and action.adminOnly then\n            return\n        end\n", 1)],
   "refusal only for admin actions: adminOnly=false still leaks nil"),
- ("U3-guard-inverted", NS,
-  [("        if user == nil then\n            NSLogger.warning(\"action '%s' denied: the sender", "        if user ~= nil then\n            NSLogger.warning(\"action '%s' denied: the sender", 1)],
+ ("U3-guard-inverted", NS, [("        if id == nil then\n            NSLogger.warning(\"action '%s' denied: the sender", "        if id ~= nil then\n            NSLogger.warning(\"action '%s' denied: the sender", 1)],
   "resolved users refused instead"),
- ("U4-guard-also-on-host", NS,
-  [("    local userId = nil\n    if connection ~= nil then\n", "    local userId = nil\n    if connection == nil and false then return end\n    if connection ~= nil then\n", 1),
-   ("        userId = user:getId()\n    end\n", "        userId = user:getId()\n    else\n        return\n    end\n", 1)],
+ ("U4-refuse-the-host-too", NS, [("        userId = id\n    end\n", "        userId = id\n    else\n        return\n    end\n", 1)],
   "the host's own call is refused too"),
- ("U5-no-return", NS,
-  [("denied: the sender has no resolved user\", actionId)\n            return\n", "denied: the sender has no resolved user\", actionId)\n", 1),
-   ("        userId = user:getId()\n", "        userId = user ~= nil and user:getId() or nil\n", 1)],
+ ("U5-no-return", NS, [("has no resolved user\", actionId)\n            return\n", "has no resolved user\", actionId)\n", 1)],
   "logged but still dispatched"),
- ("U6-user-id-falsy-zero", NS,
-  [("        userId = user:getId()\n", "        userId = user:getId() ~= 0 and user:getId() or nil\n", 1)],
-  "user id 0 turns into nil"),
- ("U7-admin-check-dropped", NS,
-  [("        if action.adminOnly and (user == nil or not user:getIsMasterUser()) then\n", "        if false then\n", 1)],
+ ("U6-user-id-falsy-zero", NS, [(IDL, "        local id = (user ~= nil and user.getId ~= nil) and user:getId() ~= 0 and user:getId() or nil\n", 1)],
+  "user id 0 turns into unresolved"),
+ ("U7-admin-check-dropped", NS, [(ADMIN, "        if false then\n", 1)],
   "adminOnly no longer checked"),
- ("U8-nil-userid-always", NS,
-  [("        userId = user:getId()\n", "        userId = nil\n", 1)],
+ ("U8-userid-dropped", NS, [(UID, "        userId = nil\n", 1)],
   "resolved user id is dropped"),
- ("U9-guard-on-userManager-missing-passes", NS,
-  [("        if user == nil then\n            NSLogger.warning(\"action '%s' denied: the sender", "        if user == nil and g_currentMission.userManager ~= nil then\n            NSLogger.warning(\"action '%s' denied: the sender", 1),
-   ("        userId = user:getId()\n", "        userId = user ~= nil and user:getId() or nil\n", 1)],
-  "no user manager: unresolved sender passes as nil"),
- ("U10-guard-by-connection-identity", NS,
-  [("        if user == nil then\n            NSLogger.warning(\"action '%s' denied: the sender", "        if user == nil and connection.getIsServer ~= nil then\n            NSLogger.warning(\"action '%s' denied: the sender", 1),
-   ("        userId = user:getId()\n", "        userId = user ~= nil and user:getId() or nil\n", 1)],
-  "refusal depends on a connection method (test connections are plain tables)"),
- ("U11-no-warning-log", NS,
-  [("            NSLogger.warning(\"action '%s' denied: the sender has no resolved user\", actionId)\n", "", 1)],
+ ("U9-missing-manager-passes", NS, [(IDL, "        local id = (user ~= nil and user.getId ~= nil) and user:getId() or (um == nil and 0 or nil)\n", 1)],
+  "no user manager: unresolved sender passes with a made-up id"),
+ ("U10-getId-unchecked", NS, [(IDL, "        local id = user ~= nil and user:getId() or nil\n", 1)],
+  "a user object without getId raises in the event read"),
+ ("U11-no-warning-log", NS, [("            NSLogger.warning(\"action '%s' denied: the sender has no resolved user\", actionId)\n", "", 1)],
   "refused silently"),
- ("U12-server-gate-dropped", NS,
-  [("    if g_currentMission == nil or not g_currentMission:getIsServer() then return end\n    local action = self.actions[actionId]", "    local action = self.actions[actionId]", 1)],
+ ("U12-server-gate-dropped", NS, [("    if g_currentMission == nil or not g_currentMission:getIsServer() then return end\n    local action = self.actions[actionId]", "    local action = self.actions[actionId]", 1)],
   "non-server peers run actions"),
+ ("U13-manager-method-unchecked", NS, [("um ~= nil and um.getUserByConnection ~= nil and um:getUserByConnection(connection) or nil", "um ~= nil and um:getUserByConnection(connection) or nil", 1)],
+  "a user manager without the method raises"),
 ]
 
 def sha(b): return hashlib.sha256(b).hexdigest()
