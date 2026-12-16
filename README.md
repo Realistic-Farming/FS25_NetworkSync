@@ -80,6 +80,43 @@ g_networkSync:requestAction("MyMod_Reset", { fieldId })
 
 An unauthorized, unknown, or malformed request applies nothing (a plain server-side early return). On a listen-server host the request applies directly.
 
+### The farm, the connection and the reply
+
+`onAction(userId, args)` is unchanged. To learn who is asking, register an `onRequest` handler instead:
+
+```lua
+g_networkSync:registerAction("MyMod_Assign", {
+    adminOnly  = false,
+    farmScoped = true,   -- optional: refuse (NO_FARM) a sender with no player farm, before the handler runs
+    onRequest  = function(ctx, args)
+        -- ctx.farmId     the farm of the SENDER'S CONNECTION, set by the server, never from args
+        -- ctx.connection the sender's connection (nil on the host)
+        -- ctx.isHost     true for the local host
+        -- ctx.userId     as in onAction
+        if not self:workerBelongsTo(args[1], ctx.farmId) then return false, "my_error_not_yours" end
+        self:assign(args[1])
+        return true
+    end,
+})
+```
+
+`ctx.farmId` is the farm the player is playing on. It is not an answer to "which farm is responsible for this field" (contract and unowned land): that belongs to the field-owner helper. A handler returns `true` (ok), `false` or `false, reason` (refused), or nothing (no verdict: it ran, it did not say). Return a translation key as the reason; NetworkSync's own codes are NOT_ADMIN, NO_FARM, UNKNOWN_ACTION and HANDLER_ERROR.
+
+To read the answer, pass a callback:
+
+```lua
+g_networkSync:requestAction("MyMod_Assign", { uuid }, function(ok, reason, actionId)
+    -- ok == true: done.  ok == false: refused, reason says why.
+    -- ok == nil: unknown (NO_VERDICT, NOT_SENT, NO_REPLY from a server without this channel, TIMEOUT, EVICTED).
+end)
+```
+
+Show "done" only for `ok == true`. When a callback is passed, an `onAction` handler's `true` and `false` are read as a verdict too, so a legacy handler that returns `false` for "nothing to do" shows as refused to a caller that asked; return nothing for a no-op. Changed public modules are sent before the reply; scoped publications arrive on their own cadence. Without a callback nothing changes: no reply is made. Server code that wants an action for a chosen farm calls its own function; `requestAction` on a server is for the local player's own input.
+
+### Private data
+
+A public module (`registerModule`) is sent to EVERY client, so every farm can read it. A module that declares `visibility = "farm"` (or anything but `"public"`) is refused with a warning. Data that belongs to one farm goes in a scoped module (`registerScopedModule`), which is built per connection.
+
 ## Single-player
 
 A no-op. The batch loop runs but broadcasts to no one; companions call `markDirty` without needing to know whether they are in single-player or multiplayer.
